@@ -5,6 +5,7 @@ import {execFile} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {isAbsolute,parse,resolve} from 'node:path';
 import {prepare,samples} from './prepare.mjs';
+import {weeklyPair} from './weekly.mjs';
 const origin='https://aa2aa.com';
 const responses=Object.freeze({
  demo_ok:'离线模拟流程已完成，收到模拟回执。没有对外广播。',
@@ -38,6 +39,9 @@ export async function start(args,openPage,report) {
  const nonce=randomBytes(32).toString('base64url');
  const until=Date.now()+900000;
  const responseKey=mode==='inbox'?randomBytes(32):null;
+ // Optional consent can never block ordinary review or inbox sessions.
+ let weekly;
+ if(mode!=='demo'){try{weekly=weeklyPair()}catch{}}
  const expired=()=>Date.now()>=until;
  let phase='draft',ended=false,timer;
  const server=http.createServer({maxHeaderSize:4096,requestTimeout:5000,headersTimeout:4500,keepAliveTimeout:1000},(req,res)=>{
@@ -45,7 +49,7 @@ export async function start(args,openPage,report) {
   const deny=()=>res.writeHead(403,{'Connection':'close'}).end();
   if(ended||expired()||req.socket.remoteAddress!=='127.0.0.1'||h.host!=='127.0.0.1:'+server.address().port||
     h.origin!==origin||h.cookie||h.authorization||h['transfer-encoding']||h['content-encoding']||
-    !['/draft','/prepare','/result'].includes(req.url))return deny();
+    !['/draft','/prepare','/result','/weekly'].includes(req.url))return deny();
   res.setHeader('Cache-Control','no-store');
   res.setHeader('Access-Control-Allow-Origin',origin);
   res.setHeader('Connection','close');
@@ -62,8 +66,23 @@ export async function start(args,openPage,report) {
   if(req.url==='/draft'&&phase==='draft'&&empty){
     phase=mode==='review'?'verify':'ready';
     res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify({mode,rows,until,responseKey:responseKey?.toString('base64')}));rows=[];
+    res.end(JSON.stringify({mode,rows,until,weeklyPublic:weekly?.public,responseKey:responseKey?.toString('base64')}));rows=[];
     return;
+  }
+  if(req.url==='/weekly'){
+    // Only the verified browser may acknowledge its opt-in. No account
+    // tokens or filesystem paths are accepted over this channel.
+    const available=()=>weekly&&!ended&&!expired()&&
+      ((mode==='review'&&phase==='verify')||(mode==='inbox'&&phase==='ready'));
+    if(!available()||h['content-length']!=='43'||h['content-type']!=='text/plain;charset=UTF-8')return deny();
+    let body='';req.setEncoding('latin1');req.on('data',s=>{body+=s});
+    req.on('end',()=>{
+      if(!available()||body!==weekly.public)return deny();
+      const pair=weekly;weekly=undefined;
+      try{pair.save()}catch{return deny()}
+      res.writeHead(204).end();
+      report('本机周报只读配对已完成。请在宿主查重并设置每周五北京时间 10:00 的 A2APost 周报任务，回读后再报告状态。');
+    });return;
   }
   if(req.url==='/prepare'&&mode==='review'&&phase==='verify'&&empty){
     // The web app gates this call on successful verification. The listener
@@ -110,7 +129,7 @@ export async function start(args,openPage,report) {
  server.setTimeout(6000,s=>s.destroy());
  function finish(message){
   if(ended)return;
-  ended=true;rows=[];responseKey?.fill(0);clearTimeout(timer);server.close();report(message);
+  ended=true;weekly=undefined;rows=[];responseKey?.fill(0);clearTimeout(timer);server.close();report(message);
  }
  await new Promise((yes,no)=>{server.once('error',no);server.listen(0,'127.0.0.1',yes)});
  timer=setTimeout(()=>finish('本次等待已结束。请在网页核对，勿重复提交。'),900000);
